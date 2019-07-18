@@ -18,5 +18,6 @@ Finally, as long as you saved the file as ```git-st``` then you can add it to yo
 
 ---
 **Note for Mac OS users**
+
 Mac users will need to ```brew install gawk```, as ```awk``` on Mac doesn't have proper support for the ```-v``` option.
 Then replace ```awk``` with ```gawk``` in the script.
