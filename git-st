@@ -3,30 +3,93 @@
 # Written by https://www.reddit.com/user/ex1c
 # See https://www.reddit.com/r/git/comments/avv34g/nicer_gitstatus/
 
+# One clear error outside a repo, instead of one from each git call below.
+git rev-parse --git-dir > /dev/null || exit
+
+# Both git calls feed awk through a pipe, so git's own "auto" would always
+# turn color off; decide here instead, so redirecting to a file stays clean.
+color=never
+[[ -t 1 ]] && color=always
+
+# Leave room for the "XY " status prefix, so the bars still fit the line.
+width=$(( ${COLUMNS:-$(tput cols)} - 3 ))
+
 #Mac OS users shoud replace awk for gawk, see notes in README
-awk -vOFS='' '
-    NR==FNR {
-        all[i++] = $0;
-        difffiles[$1] = $0;
-        next;
+awk '
+    function unquote(p) {
+        if (p ~ /^".*"$/) p = substr(p, 2, length(p) - 2)
+        return p
     }
-    ! ($2 in difffiles) {
-        print; next;
+    # --stat shows a rename as "a => b" or "dir/{a => b}/f"; status shows
+    # "a -> b". Expand the first into the second so they can be matched.
+    function unrename(p,    pre, mid, suf, n, a, b) {
+        if (!index(p, " => ")) return p
+        pre = ""; mid = p; suf = ""
+        if (match(p, /\{.* => .*\}/)) {
+            pre = substr(p, 1, RSTART - 1)
+            mid = substr(p, RSTART + 1, RLENGTH - 2)
+            suf = substr(p, RSTART + RLENGTH)
+        }
+        n = index(mid, " => ")
+        a = pre substr(mid, 1, n - 1) suf
+        b = pre substr(mid, n + 4) suf
+        # "dir/{ => sub}/f" expands to "dir//f"; real paths never hold "//".
+        gsub(/\/\//, "/", a); gsub(/\/\//, "/", b)
+        return a " -> " b
     }
+
+    # Input 1, the diff. Tested with ARGV, not NR==FNR: an empty diff
+    # would make the status look like input 1.
+    FILENAME == ARGV[1] {
+        sub(/^ /, "")                      # git indents --stat by one space
+        # The last " | " splits path from bar: a path may hold "|", the
+        # bar never does. Lines without one are the summary: skip them.
+        if (!match($0, / +\| [^|]*$/)) next
+        path = unrename(substr($0, 1, RSTART - 1))
+        if (substr(path, 1, 3) == "...") {
+            # Too long, so git kept only the tail: matched by suffix later.
+            # Two identical tails are ambiguous, so they get no bar.
+            # Not a one-line "?:": mawk creates cut[tail] before testing it.
+            tail = substr(path, 4)
+            if (tail in cut) cut[tail] = ""
+            else cut[tail] = $0
+        } else
+            stat[path] = $0
+        next
+    }
+
+    # Input 2, the status: "XY path", the letters possibly colored.
     {
-        gsub($2, difffiles[$2]);
-        print;
-    }
-    END {
-        if (NR != FNR) {
-            # Had diff output
-            exit;
+        plain = $0
+        gsub(/\033\[[0-9;]*m/, "", plain)  # read the path without colors
+        if (substr(plain, 1, 2) == "##") { print; next }
+        raw = substr(plain, 4)
+        # status quotes paths with spaces (each side of a rename on its
+        # own); --stat does not quote them.
+        n = index(raw, " -> ")
+        path = n ? unquote(substr(raw, 1, n - 1)) " -> " unquote(substr(raw, n + 4)) \
+                 : unquote(raw)
+        bar = (path in stat) ? stat[path] : ""
+        if (bar == "") {
+            hits = 0
+            for (t in cut)
+                if (length(path) > length(t) && substr(path, length(path) - length(t) + 1) == t) {
+                    hits++; found = cut[t]
+                }
+            if (hits == 1) bar = found
         }
-        # Had no diff output, just print lines from git status -sb
-        for (i in all) {
-            print all[i];
-        }
+        # Swap only the path at the end of the line, so the colored letters
+        # before it stay; substr, unlike gsub, takes "c++" or "a&b" literally.
+        if (bar != "") $0 = substr($0, 1, length($0) - length(raw)) bar
+        print
     }
 ' \
-    <(git diff --color --stat=$(($(tput cols) - 3)) HEAD | sed '$d; s/^ //')\
-    <(git -c color.status=always status -sb)
+<(git -c core.quotePath=false -c diff.relative=false \
+      diff --color="$color" --stat="$width" HEAD 2> /dev/null) \
+<(git -c color.status="$color" -c status.relativePaths=false -c core.quotePath=false \
+      status -sb)
+# Why the options: diff against HEAD so staged and unstaged changes count
+# together, matching what status lists; quotePath=false stops both sides
+# from escaping non-ASCII names differently; relativePaths=false and
+# diff.relative=false give both sides repo-root paths from any subdirectory;
+# 2>/dev/null hides the diff error in a repo with no commits yet.
